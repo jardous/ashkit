@@ -11,6 +11,7 @@ engine and the interactive X11 editor to the host.
 
 | Stereo WAV | What to listen for |
 | --- | --- |
+| [Full kit loop](demos/full-kit-96bpm.wav) | 96 BPM, four bars of 4/4 (10 seconds). Kick, snare, rimshots, hats, crash, ride and a four-tom fill. Repeat the entire WAV. |
 | [Four-bar groove](preview.wav) | 92 BPM, ghost notes, ride pattern and descending fill |
 | [Snare](demos/snare.wav) | Center, rimshot and sidestick, each played soft then hard |
 | [Ride](demos/ride.wav) | Tip, bell, shaft and choke |

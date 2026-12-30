@@ -62,11 +62,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = encode_wav(samples.view_of())
     std.sys.Fs.write("preview.wav", bytes)?
     std.sys.Fs.make_dir_all("demos")?
+    std.sys.Fs.write("demos/full-kit-96bpm.wav", encode_wav(full_kit_loop().view_of()))?
     let snare: [u32; 6] = [38,38,37,37,42,42]
     let ride: [u32; 8] = [60,60,61,61,62,62,63,0]
     let toms: [u32; 10] = [71,71,69,69,67,67,65,65,0,0]
     std.sys.Fs.write("demos/snare.wav", encode_wav(audition(snare, 36000).view_of()))?
     std.sys.Fs.write("demos/ride.wav", encode_wav(audition(ride, 30000).view_of()))?
     std.sys.Fs.write("demos/toms.wav", encode_wav(audition(toms, 30000).view_of()))?
-    std.sys.Stdio.write_out("wrote preview.wav and demos/{snare,ride,toms}.wav\n")?
+    std.sys.Stdio.write_out("wrote preview.wav and demos/{full-kit-96bpm,snare,ride,toms}.wav\n")?
 }
