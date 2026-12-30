@@ -20,6 +20,20 @@ engine and the interactive X11 editor to the host.
 These are 48 kHz, 16-bit listening examples. The plugin generates its sound
 without loading any of them. Run `blood run` in this directory to render them.
 
+## File sizes
+
+Each plugin includes the editor artwork and generates all drum sounds in real
+time. No sample library is required. Sizes are rounded from the x86-64 Linux
+build of Ashkit 0.1.0 and may vary with the toolchain.
+
+| Component | Size |
+| --- | ---: |
+| CLAP plugin (`Ashkit.clap`) | 782 KiB |
+| LV2 bundle (`Ashkit.so` and `manifest.ttl`) | 783 KiB |
+| Blood static library (`ash.a`, build only) | 855 KiB |
+| Required drum samples | 0 bytes |
+| Five optional WAV demos | 7.37 MB |
+
 ## Build and install
 
 Tested with Blood 0.0.28 on x86-64 Linux. Install Clang, GNU Make 4.3 or
