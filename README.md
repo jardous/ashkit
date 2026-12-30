@@ -5,9 +5,21 @@ The [Blood](https://github.com/anomalyco/blood) engine synthesizes each strike
 from oscillators, resonators and filtered noise. A C++20 adapter connects the
 engine and the interactive X11 editor to the host.
 
+## Listen
+
+Press Play to hear the full kit at 96 BPM. The four-bar groove ends with a
+descending fill across all four toms.
+
+https://github.com/user-attachments/assets/5ddb9e33-36f7-4d61-8a1c-db7b81258190
+
+<details>
+<summary>View the editor screenshot</summary>
+
 ![Ashkit editor showing the playable studio kit](kit.png)
 
-## Listen
+</details>
+
+### Optional WAV files
 
 | Stereo WAV | What to listen for |
 | --- | --- |
