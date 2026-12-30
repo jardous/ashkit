@@ -10,7 +10,7 @@ engine and the interactive X11 editor to the host.
 Press Play to hear the full kit at 96 BPM. The four-bar groove ends with a
 descending fill across all four toms.
 
-https://github.com/user-attachments/assets/5ddb9e33-36f7-4d61-8a1c-db7b81258190
+https://github.com/user-attachments/assets/99273b57-0e61-4d0f-96e9-57d6cc8c7767
 
 <details>
 <summary>View the editor screenshot</summary>
