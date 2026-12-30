@@ -1,0 +1,72 @@
+namespace ashkit
+
+/// Appends a little-endian unsigned 16-bit value.
+priv fn push_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 255u16).to_u8())
+    b.push_byte((v >> 8u16).to_u8())
+}
+
+/// Appends a little-endian unsigned 32-bit value.
+priv fn push_u32(mut b: std.bytes.Bytes, v: u32) {
+    push_u16(mut b, (v & 65535u32).to_u16())
+    push_u16(mut b, (v >> 16u32).to_u16())
+}
+
+/// Appends one clamped 16-bit sample, little-endian.
+priv fn push_pcm(mut b: std.bytes.Bytes, x: f32) {
+    let scaled = audio.clamp_f32(x, -1.0, 1.0) * 32000.0
+    let s = scaled.to_i32()
+    let bits = if s < 0 { (s + 65536).to_u16() } else { s.to_u16() }
+    push_u16(mut b, bits)
+}
+
+/// Encodes interleaved stereo f32 as 16-bit PCM WAV at 48 kHz.
+priv fn encode_wav(samples: [f32]) -> std.Vec<u8> {
+    let frames = samples.len() / 2
+    let data_bytes = (frames * 4).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44 + frames * 4)
+    b.push_str("RIFF")
+    push_u32(mut b, 36u32 + data_bytes)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    push_u32(mut b, 16)
+    push_u16(mut b, 1)
+    push_u16(mut b, 2)
+    push_u32(mut b, 48000)
+    push_u32(mut b, 192000)
+    push_u16(mut b, 4)
+    push_u16(mut b, 16)
+    b.push_str("data")
+    push_u32(mut b, data_bytes)
+    for i in 0..samples.len() {
+        push_pcm(mut b, samples[i])
+    }
+    std.bytes.Bytes.into_vec(b)
+}
+
+test "audition preserves stereo length and silent unmapped notes" {
+    let notes: [u32; 2] = [0, 38]
+    let data = audition(notes, 512)
+    assert data.len() == 2048
+    let peak: f32 = 0.0
+    for i in 0..data.len() {
+        if i < 1024 { assert data[i] == 0.0 }
+        if data[i].abs() > peak { peak = data[i].abs() }
+    }
+    assert peak > 0.01
+}
+
+/// Render the groove and articulation examples for the repository.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let samples = render_groove()
+    let bytes = encode_wav(samples.view_of())
+    std.sys.Fs.write("preview.wav", bytes)?
+    std.sys.Fs.make_dir_all("demos")?
+    let snare: [u32; 6] = [38,38,37,37,42,42]
+    let ride: [u32; 8] = [60,60,61,61,62,62,63,0]
+    let toms: [u32; 10] = [71,71,69,69,67,67,65,65,0,0]
+    std.sys.Fs.write("demos/snare.wav", encode_wav(audition(snare, 36000).view_of()))?
+    std.sys.Fs.write("demos/ride.wav", encode_wav(audition(ride, 30000).view_of()))?
+    std.sys.Fs.write("demos/toms.wav", encode_wav(audition(toms, 30000).view_of()))?
+    std.sys.Stdio.write_out("wrote preview.wav and demos/{snare,ride,toms}.wav\n")?
+}

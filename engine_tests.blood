@@ -1,0 +1,51 @@
+namespace ashkit
+
+/// Hits must cover later bars, and stay in time order so the player cannot get stuck.
+test "schedule covers the later bars in order" {
+    let ev = schedule()
+    assert ev.len() > 40
+    let prev: u64 = 0
+    for i in 0..ev.len() {
+        assert ev[i].frame >= prev
+        prev = ev[i].frame
+    }
+    assert ev[ev.len() - 1].frame > 400000
+}
+
+/// The snare must still have energy after the head would have died, or the wires are missing.
+test "snare wires still ring after 100 ms" {
+    let early = snare_energy(0.01, 0.04)
+    let late = snare_energy(0.10, 0.18)
+    assert early > 0.0001
+    assert late > 0.00002
+    assert late < early
+    assert std.f32.is_finite(early) && std.f32.is_finite(late)
+}
+
+/// The groove is a real stereo buffer, finite, and not a silent file.
+test "groove is finite and loud enough to judge" {
+    let g = render_groove()
+    assert g.len() > 48000 * 8
+    let peak: f32 = 0.0
+    for i in 0..g.len() {
+        assert std.f32.is_finite(g[i])
+        if g[i].abs() > peak { peak = g[i].abs() }
+    }
+    assert peak > 0.4 && peak < 0.95
+    let late = rms_from(g.view_of(), 3.0, 3.6)
+    assert late > 0.01
+}
+
+/// RMS of an interleaved buffer between two times, in seconds.
+priv fn rms_from(samples: [f32], from_s: f32, to_s: f32) -> f32 {
+    let from = (from_s * 48000.0).to_u64() * 2
+    let to = (to_s * 48000.0).to_u64() * 2
+    let end = if to < samples.len() { to } else { samples.len() }
+    let acc: f32 = 0.0
+    let n: f32 = 0.0
+    for i in from..end {
+        acc = acc + samples[i] * samples[i]
+        n = n + 1.0
+    }
+    if n == 0.0 { 0.0 } else { std.f32.sqrt(acc / n) }
+}

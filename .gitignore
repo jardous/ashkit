@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/ashkit
+/ash.a
+/ash.h
+/Ashkit.clap
+/host_test
+/studio.inc
+/studio.inc.tmp

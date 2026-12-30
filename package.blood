@@ -1,0 +1,7 @@
+Package {
+    name: "ashkit"
+    version: "0.1.0"
+    entry: "ashkit.main"
+    ffi: Ffi { symbols: ["ash_*"] }
+    deps: [Dep { name: "audio", source: .Blood }]
+}

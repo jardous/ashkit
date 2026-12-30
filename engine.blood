@@ -1,0 +1,998 @@
+namespace ashkit
+
+/// Sample rate the voice tunings are written for. Matches `audio.SR`.
+priv const SR: f32 = 48000.0
+
+/// One-pole decay for a time constant in milliseconds. A 1 ms constant is nearly a click.
+priv fn coef_ms(ms: f32) -> f32 {
+    audio.fast_exp(-1.0 / (ms * 0.001 * SR))
+}
+
+/// Wrapped sine. Phase is cycles, not radians, because `fast_sin01` takes `0..1`.
+priv fn sine(phase: f32) -> f32 {
+    audio.fast_sin01(audio.wrap01(phase))
+}
+
+/// Next bipolar noise sample, plus the updated generator state.
+priv fn noise(state: u64) -> (f32, u64) {
+    let s = state
+    let n = audio.rng_bipolar(mut s)
+    (n, s)
+}
+
+/// One decaying sine partial. Pan is applied by the voice, not here.
+@derive(Copy)
+priv struct Partial {
+    phase: f32 = 0.0
+    inc: f32 = 0.0
+    amp: f32 = 0.0
+    decay: f32 = 0.0
+}
+
+/// Advances one partial and returns its sample.
+priv fn Partial.tick(mut p: Partial) -> f32 {
+    let y = sine(p.phase) * p.amp
+    p.phase = audio.wrap01(p.phase + p.inc)
+    p.amp = p.amp * p.decay
+    y
+}
+
+/// Narrow noise resonator used as one snare wire.
+@derive(Copy)
+priv struct Wire {
+    filt: audio.CytomicSvf = audio.CytomicSvf {}
+    env: f32 = 0.0
+    decay: f32 = 0.0
+    gain: f32 = 0.0
+}
+
+/// Acoustic-ish kick: pitch sweep, beater click, and a stable shell note.
+priv struct Kick {
+    active: bool = false
+    phase: f32 = 0.0
+    harm_phase: f32 = 0.0
+    shell_phase: f32 = 0.0
+    base_hz: f32 = 52.0
+    top_hz: f32 = 160.0
+    pitch_env: f32 = 0.0
+    pitch_decay: f32 = 0.0
+    body_env: f32 = 0.0
+    body_decay: f32 = 0.0
+    harm_env: f32 = 0.0
+    harm_decay: f32 = 0.0
+    shell_env: f32 = 0.0
+    shell_decay: f32 = 0.0
+    beater: audio.CytomicSvf = audio.CytomicSvf {}
+    beater_env: f32 = 0.0
+    beater_decay: f32 = 0.0
+    rng: u64 = 1
+    gain: f32 = 0.0
+    gate: f32 = 0.0
+}
+
+/// Starts a kick. Harder hits have a higher sweep and a louder beater, not just more gain.
+priv fn Kick.trigger(mut k: Kick, vel: f32, seed: u64) {
+    let v = audio.clamp_f32(vel, 0.05, 1.0)
+    let (j, rng) = noise(seed | 1)
+    k.rng = rng
+    k.active = true
+    k.phase = 0.02
+    k.harm_phase = 0.15
+    k.shell_phase = 0.4
+    k.base_hz = 50.0 + j * 1.4
+    k.top_hz = 130.0 + 55.0 * v
+    k.pitch_env = 1.0
+    k.pitch_decay = coef_ms(26.0 + 8.0 * (1.0 - v))
+    k.body_env = 1.0
+    k.body_decay = coef_ms(150.0 + 40.0 * (1.0 - v))
+    k.harm_env = 0.55 * v
+    k.harm_decay = coef_ms(42.0)
+    k.shell_env = 0.22
+    k.shell_decay = coef_ms(220.0)
+    k.beater = audio.CytomicSvf.new(2400.0 + 900.0 * v, 0.85)
+    k.beater_env = 0.35 + 0.65 * v
+    k.beater_decay = coef_ms(4.5 + 2.0 * (1.0 - v))
+    k.gain = 0.86 * v
+    k.gate = 0.0
+}
+
+/// One kick sample. The shell sine stays on the note after the sweep falls.
+priv fn Kick.tick(mut k: Kick) -> f32 {
+    if !k.active { return 0.0 }
+    k.gate = audio.clamp_f32(k.gate + 0.12, 0.0, 1.0)
+    let f = k.base_hz + (k.top_hz - k.base_hz) * k.pitch_env
+    k.pitch_env = k.pitch_env * k.pitch_decay
+    k.phase = audio.wrap01(k.phase + f / SR)
+    k.harm_phase = audio.wrap01(k.harm_phase + f * 2.0 / SR)
+    k.shell_phase = audio.wrap01(k.shell_phase + 74.0 / SR)
+    let body = sine(k.phase) * k.body_env
+    let harm = sine(k.harm_phase) * k.harm_env
+    let shell = sine(k.shell_phase) * k.shell_env
+    k.body_env = k.body_env * k.body_decay
+    k.harm_env = k.harm_env * k.harm_decay
+    k.shell_env = k.shell_env * k.shell_decay
+    let (n, rng) = noise(k.rng)
+    k.rng = rng
+    let beater = k.beater.step(audio.SvfMode.BandPass, n) * k.beater_env
+    k.beater_env = k.beater_env * k.beater_decay
+    let y = body * 0.82 + harm * 0.28 + shell * 0.2 + beater * 0.62
+    if k.body_env < 0.0008 && k.beater_env < 0.0008 && k.shell_env < 0.0008 {
+        k.active = false
+    }
+    audio.tanh7(y * 1.25) * k.gain * k.gate
+}
+
+/// Snare: inharmonic head, stick crack, and wires that keep buzzing after the head dies.
+priv struct Snare {
+    active: bool = false
+    rim: [Partial; 3] = [Partial {}; 3]
+    contact: audio.CytomicSvf = audio.CytomicSvf {}
+    contact_env: f32 = 0.0
+    contact_decay: f32 = 0.0
+    wire_delay: f32 = 1.0
+    delay_decay: f32 = 0.0
+    tones: [Partial; 3] = [Partial {}; 3]
+    pitch_env: f32 = 0.0
+    pitch_decay: f32 = 0.0
+    stick: audio.CytomicSvf = audio.CytomicSvf {}
+    stick_env: f32 = 0.0
+    stick_decay: f32 = 0.0
+    wires: [Wire; 8] = [Wire {}; 8]
+    strike_env: f32 = 0.0
+    strike_decay: f32 = 0.0
+    wire_env: f32 = 0.0
+    wire_decay: f32 = 0.0
+    rng_l: u64 = 1
+    rng_r: u64 = 2
+    gain: f32 = 0.0
+    pan: f32 = 0.06
+    gate: f32 = 0.0
+}
+
+/// Snare-wire center frequencies. Spread wide so the rattle is not one whistle.
+priv fn wire_hz(i: u64) -> f32 {
+    if i == 0 { 1450.0 }
+    else if i == 1 { 2100.0 }
+    else if i == 2 { 2780.0 }
+    else if i == 3 { 3600.0 }
+    else if i == 4 { 4700.0 }
+    else if i == 5 { 6100.0 }
+    else if i == 6 { 7900.0 }
+    else { 9800.0 }
+}
+
+/// Starts a snare. Soft hits stay round. Hard hits bring up the wires and the stick.
+priv fn Snare.trigger(mut s: Snare, vel: f32, pan: f32, seed: u64, rimshot: bool) {
+    let v = audio.clamp_f32(vel, 0.04, 1.0)
+    let (j, rng) = noise(seed | 3)
+    s.rng_l = rng
+    s.rng_r = rng ^ 0xA5A5_5A5A_1234_5678u64
+    s.active = true
+    s.pitch_env = 0.025 + 0.045 * v
+    s.pitch_decay = coef_ms(8.0)
+    s.pan = pan
+    s.gate = 0.0
+    s.gain = 0.65 * v
+    let fund = 192.0 + j * 3.0 + 5.0 * v
+    let ratios: [f32; 3] = [1.0, 1.62, 2.34]
+    let decays: [f32; 3] = [43.0, 26.0, 18.0]
+    let amps: [f32; 3] = [0.83, 0.39, 0.20]
+    // A simultaneous strike on the hoop and skin excites the shell more strongly.
+    let rim_hz: [f32; 3] = [814.0, 1427.0, 2673.0]
+    let rim_ms: [f32; 3] = [33.0, 14.0, 6.0]
+    let rim_amp: [f32; 3] = [0.48, 0.43, 0.31]
+    for i in 0..3 {
+        let hz = fund * ratios[i]
+        s.tones[i] = Partial {
+            phase: (i.to_f32() * 0.17)
+            inc: hz / SR
+            amp: amps[i] * (0.4 + 0.6 * v) * (if rimshot { 0.74 } else { 1.0 })
+            decay: coef_ms(decays[i])
+        }
+        s.rim[i] = Partial {
+            phase: 0.04 * i.to_f32()
+            inc: rim_hz[i] * (1.0 + j * 0.012) / SR
+            amp: if rimshot { rim_amp[i] * (0.55 + 0.45 * v) } else { 0.0 }
+            decay: coef_ms(rim_ms[i])
+        }
+    }
+    s.contact = audio.CytomicSvf.new(if rimshot { 2390.0 } else { 870.0 }, 1.5)
+    s.contact_env = if rimshot { 1.6 } else { 0.96 }
+    s.contact_decay = coef_ms(if rimshot { 3.6 } else { 8.0 })
+    s.stick = audio.CytomicSvf.new(2600.0 + 1800.0 * v, 0.85)
+    s.stick_env = (0.26 + 0.64 * v * v) * (if rimshot { 1.45 } else { 0.8 })
+    s.stick_decay = coef_ms(3.0)
+    s.wire_delay = 1.0
+    s.delay_decay = coef_ms(1.7)
+    s.strike_env = 1.0
+    s.strike_decay = coef_ms(14.0 + 10.0 * (1.0 - v))
+    s.wire_env = 1.0
+    s.wire_decay = coef_ms(92.0 + 45.0 * v)
+    for i in 0..8 {
+        let q = 1.05 + i.to_f32() * 0.11
+        s.wires[i] = Wire {
+            filt: audio.CytomicSvf.new(wire_hz(i) * (1.0 + j * 0.008), q)
+            env: 1.0
+            decay: coef_ms(140.0 + i.to_f32() * 12.0)
+            gain: (0.55 + 0.45 * v) * (1.12 - i.to_f32() * 0.075)
+        }
+    }
+}
+
+/// One snare sample. Tone stays centered. Wires are a little wider than the head.
+priv fn Snare.tick(mut s: Snare) -> (f32, f32) {
+    if !s.active { return (0.0, 0.0) }
+    s.gate = audio.clamp_f32(s.gate + 0.2, 0.0, 1.0)
+    let pitch = 1.0 + s.pitch_env
+    s.pitch_env = s.pitch_env * s.pitch_decay
+    let tone = 0.0
+    let rim: f32 = 0.0
+    for i in 0..3 {
+        rim += s.rim[i].tick()
+        let p = s.tones[i]
+        let y = sine(p.phase) * p.amp
+        p.phase = audio.wrap01(p.phase + p.inc * pitch)
+        p.amp = p.amp * p.decay
+        s.tones[i] = p
+        tone = tone + y
+    }
+    let (n_l, rng_l) = noise(s.rng_l)
+    s.rng_l = rng_l
+    let (n_r, rng_r) = noise(s.rng_r)
+    s.rng_r = rng_r
+    let stick = s.stick.step(.BandPass, n_l) * s.stick_env
+    let contact = s.contact.step(.BandPass, n_r) * s.contact_env
+    s.contact_env *= s.contact_decay
+    s.stick_env = s.stick_env * s.stick_decay
+    // Wires are driven by the strike and by the head, so they buzz with the shell
+    // instead of hissing on their own.
+    let excit = (1.0 - s.wire_delay) * (0.36 * s.strike_env + 0.38 * s.wire_env + tone.abs() * 0.22)
+    s.wire_delay *= s.delay_decay
+    s.strike_env = s.strike_env * s.strike_decay
+    let wires = 0.0
+    for i in 0..8 {
+        let w = s.wires[i]
+        let drive = if (i & 1) == 0 { n_l } else { n_r }
+        let y = w.filt.step(.BandPass, drive * excit) * w.env * w.gain
+        w.env = w.env * w.decay
+        s.wires[i] = w
+        wires = wires + y
+    }
+    s.wire_env = s.wire_env * s.wire_decay
+    if s.wire_env < 0.004 && s.tones[0].amp < 0.002 {
+        s.active = false
+    }
+    let head = audio.tanh7(tone * 0.86 + stick + contact + rim) * s.gain * s.gate
+    let rattle = audio.tanh7(wires * 0.58) * s.gain * s.gate
+    let air = n_r * s.wire_env * 0.035 * s.gain * s.gate
+    let l = head * (1.0 - s.pan) + rattle
+    let r = head * (1.0 + s.pan) + rattle * 0.82 + air
+    (l, r)
+}
+
+/// Closed or open hat. The open hat's noise outlasts its metal partials.
+priv struct Hat {
+    active: bool = false
+    choking: bool = false
+    choke: f32 = 1.0
+    partials: [Partial; 8] = [Partial {}; 8]
+    air: audio.CytomicSvf = audio.CytomicSvf {}
+    air_env: f32 = 0.0
+    air_decay: f32 = 0.0
+    rng: u64 = 1
+    gain: f32 = 0.0
+    gate: f32 = 0.0
+    pan: f32 = -0.35
+}
+
+/// Metallic hat ratios, irrational enough that the sum is not a beep.
+priv fn hat_ratio(i: u64) -> f32 {
+    if i == 0 { 1.0 }
+    else if i == 1 { 1.19 }
+    else if i == 2 { 1.41 }
+    else if i == 3 { 1.67 }
+    else if i == 4 { 1.97 }
+    else if i == 5 { 2.33 }
+    else if i == 6 { 2.76 }
+    else { 3.28 }
+}
+
+/// Starts a hat. `open` keeps the noise wash after the metal dies.
+priv fn Hat.trigger(mut h: Hat, vel: f32, open: bool, pan: f32, seed: u64) {
+    let v = audio.clamp_f32(vel, 0.05, 1.0)
+    let (j, rng) = noise(seed | 9)
+    h.rng = rng
+    h.active = true
+    h.choking = false
+    h.choke = 1.0
+    h.gate = 0.0
+    h.pan = pan
+    h.gain = if open { 0.34 } else { 0.22 }
+    let base = (if open { 2850.0 } else { 3200.0 }) * (1.0 + j * 0.01)
+    let metal_ms = if open { 160.0 } else { 18.0 + 10.0 * v }
+    let air_ms = if open { 520.0 } else { 14.0 }
+    for i in 0..8 {
+        let roll = 1.0 / (1.0 + i.to_f32() * (1.15 - 0.75 * v))
+        let hz = base * hat_ratio(i)
+        let clamped = if hz > 17000.0 { 17000.0 } else { hz }
+        h.partials[i] = Partial {
+            phase: i.to_f32() * 0.13 + j
+            inc: clamped / SR
+            amp: roll * (0.35 + 0.65 * v)
+            decay: coef_ms(metal_ms * (1.15 - i.to_f32() * 0.06))
+        }
+    }
+    h.air = audio.CytomicSvf.new(if open { 7000.0 } else { 8500.0 }, 0.7)
+    h.air_env = 0.45 + 0.55 * v
+    h.air_decay = coef_ms(air_ms)
+}
+
+/// Fades an open hat when the closed hat takes over, instead of cutting it.
+priv fn Hat.choke(mut h: Hat) {
+    if h.active {
+        h.choking = true
+    }
+}
+
+/// One hat sample.
+priv fn Hat.tick(mut h: Hat) -> (f32, f32) {
+    if !h.active { return (0.0, 0.0) }
+    h.gate = audio.clamp_f32(h.gate + 0.35, 0.0, 1.0)
+    if h.choking {
+        h.choke = h.choke * 0.86
+        if h.choke < 0.004 {
+            h.active = false
+            return (0.0, 0.0)
+        }
+    }
+    let metal = 0.0
+    for i in 0..8 {
+        let p = h.partials[i]
+        let y = p.tick()
+        h.partials[i] = p
+        metal = metal + y
+    }
+    let (n, rng) = noise(h.rng)
+    h.rng = rng
+    let air = h.air.step(audio.SvfMode.HighPass, n) * h.air_env
+    h.air_env = h.air_env * h.air_decay
+    if h.air_env < 0.003 && h.partials[0].amp < 0.002 {
+        h.active = false
+    }
+    let y = (metal * 0.035 + air * 0.78) * h.gain * h.gate * h.choke
+    (y * (1.0 - h.pan), y * (1.0 + h.pan))
+}
+
+/// Tom: membrane modes plus a pitch drop, almost no noise.
+priv struct Tom {
+    active: bool = false
+    tones: [Partial; 4] = [Partial {}; 4]
+    pitch_env: f32 = 0.0
+    pitch_decay: f32 = 0.0
+    click: audio.CytomicSvf = audio.CytomicSvf {}
+    click_env: f32 = 0.0
+    click_decay: f32 = 0.0
+    rng: u64 = 1
+    gain: f32 = 0.0
+    pan: f32 = 0.0
+    gate: f32 = 0.0
+}
+
+/// Starts a tom at `fund_hz`. Lower toms pass a longer `decay_ms`.
+priv fn Tom.trigger(mut t: Tom, fund_hz: f32, decay_ms: f32, vel: f32, pan: f32, seed: u64) {
+    let v = audio.clamp_f32(vel, 0.05, 1.0)
+    let (j, rng) = noise(seed | 11)
+    t.rng = rng
+    t.active = true
+    t.pitch_env = 1.0
+    t.pitch_decay = coef_ms(22.0)
+    t.pan = pan
+    t.gate = 0.0
+    t.gain = 0.61 * v
+    let ratios: [f32; 4] = [1.0, 1.59, 2.14, 2.30]
+    let amps: [f32; 4] = [1.0, 0.42, 0.22, 0.12]
+    for i in 0..4 {
+        let hz = fund_hz * (1.0 + j * 0.01) * ratios[i]
+        t.tones[i] = Partial {
+            phase: i.to_f32() * 0.2
+            inc: hz / SR
+            amp: amps[i] * (0.45 + 0.55 * v)
+            decay: coef_ms(decay_ms / (1.0 + i.to_f32() * 0.55))
+        }
+    }
+    t.click = audio.CytomicSvf.new(1600.0 + 400.0 * v, 0.9)
+    t.click_env = 0.2 + 0.5 * v
+    t.click_decay = coef_ms(3.5)
+}
+
+/// One tom sample.
+priv fn Tom.tick(mut t: Tom) -> (f32, f32) {
+    if !t.active { return (0.0, 0.0) }
+    t.gate = audio.clamp_f32(t.gate + 0.18, 0.0, 1.0)
+    let pitch = 1.0 + t.pitch_env * 0.2
+    t.pitch_env = t.pitch_env * t.pitch_decay
+    let body = 0.0
+    for i in 0..4 {
+        let p = t.tones[i]
+        let y = sine(p.phase) * p.amp
+        p.phase = audio.wrap01(p.phase + p.inc * pitch)
+        p.amp = p.amp * p.decay
+        t.tones[i] = p
+        body = body + y
+    }
+    let (n, rng) = noise(t.rng)
+    t.rng = rng
+    let click = t.click.step(audio.SvfMode.BandPass, n) * t.click_env
+    t.click_env = t.click_env * t.click_decay
+    if t.tones[0].amp < 0.0015 && t.click_env < 0.002 {
+        t.active = false
+    }
+    let y = (body * 0.7 + click * 0.4) * t.gain * t.gate
+    (y * (1.0 - t.pan), y * (1.0 + t.pan))
+}
+
+/// Crash or ride. Many inharmonic partials plus a short stick-on-metal noise, not a bell.
+priv struct Cymbal {
+    active: bool = false
+    bands: [audio.CytomicSvf; 16] = [audio.CytomicSvf {}; 16]
+    wash: audio.CytomicSvf = audio.CytomicSvf {}
+    wash_env: f32 = 0.0
+    wash_decay: f32 = 0.0
+    rng: u64 = 1
+    gain: f32 = 0.0
+    pan: f32 = 0.0
+    gate: f32 = 0.0
+}
+
+/// Stretched metal partial. Integer harmonics would sound like a bell or a buzz.
+priv fn cym_ratio(i: u64) -> f32 {
+    let k = (i + 1).to_f32()
+    k * (1.0 + 0.085 * k)
+}
+
+/// Add energy to the plate without cutting off the preceding ride stroke.
+priv fn Cymbal.trigger(mut c: Cymbal, ride: bool, vel: f32, pan: f32, seed: u64) {
+    let v = audio.clamp_f32(vel, 0.05, 1.0)
+    let (j, rng) = noise(seed | 13)
+    c.rng = rng
+    c.active = true
+    c.gate = if ride && c.wash_env > 0.001 { 1.0 } else { 0.0 }
+    c.pan = pan
+    c.gain = if ride { 0.21 } else { 0.28 }
+    let base = if ride { 355.0 } else { 280.0 }
+    for i in 0..16 {
+        let hz = base * cym_ratio(i) * (1.0 + j * 0.004)
+        let clamped = if hz > 16000.0 { 16000.0 } else { hz }
+        if !ride || c.gate == 0.0 {
+            c.bands[i] = audio.CytomicSvf.new(clamped, if ride { 11.0 } else { 7.0 })
+        }
+    }
+    if !ride || c.gate == 0.0 {
+        c.wash = audio.CytomicSvf.new(if ride { 7200.0 } else { 4500.0 }, 0.65)
+    }
+    c.wash_env = audio.clamp_f32(c.wash_env + v, 0.0, if ride { 0.85 } else { 1.2 })
+    c.wash_decay = coef_ms(if ride { 435.0 } else { 470.0 })
+}
+
+/// One cymbal sample. Odd partials lean left so the wash is not a mono beep.
+priv fn Cymbal.tick(mut c: Cymbal) -> (f32, f32) {
+    if !c.active { return (0.0, 0.0) }
+    c.gate = audio.clamp_f32(c.gate + 0.08, 0.0, 1.0)
+    let l = 0.0
+    let r = 0.0
+    for i in 0..16 {
+        // Independent, continuously excited bands keep the tail diffuse.
+        let excitation = audio.rng_bipolar(mut c.rng)
+        let y = c.bands[i].step(.BandPass, excitation) * c.wash_env * 0.075
+        let side = if (i & 1) == 0 { 0.25 } else { -0.25 }
+        l = l + y * (1.0 + side)
+        r = r + y * (1.0 - side)
+    }
+    let (n, rng) = noise(c.rng)
+    c.rng = rng
+    let wash = c.wash.step(audio.SvfMode.HighPass, n) * c.wash_env
+    c.wash_env = c.wash_env * c.wash_decay
+    if c.wash_env < 0.001 {
+        c.active = false
+    }
+    let g = c.gain * c.gate
+    let wl = (l * 0.55 + wash * 0.4) * g
+    let wr = (r * 0.55 + wash * 0.32) * g
+    (wl * (1.0 - c.pan), wr * (1.0 + c.pan))
+}
+
+/// The bow keeps ringing underneath the shorter stick and bell modes.
+priv struct Ride {
+    plate: Cymbal = Cymbal {}
+    modes: [Partial; 6] = [Partial {}; 6]
+    wood: audio.CytomicSvf = audio.CytomicSvf {}
+    attack: f32 = 0.0
+    decay: f32 = 0.0
+}
+
+/// Shape the contact spectrum independently from the sustained wash.
+priv fn Ride.trigger(mut r: Ride, vel: f32, seed: u64, bell: bool, shaft: bool) {
+    let v = audio.clamp_f32(vel, 0.0, 1.0)
+    let send: f32 = if shaft { 0.89 } else if bell { 0.21 } else { 0.38 }
+    r.plate.trigger(true, v * send, 0.28, seed)
+    r.wood = audio.CytomicSvf.new(2300.0 + 2200.0 * v, 1.15)
+    r.attack = v * (if shaft { 0.28 } else { 0.20 })
+    r.decay = coef_ms(if shaft { 12.0 } else { 5.5 })
+    let hz: [f32; 6] = [1570.0, 2047.0, 2713.0, 2936.0, 4121.0, 5839.0]
+    let times: [f32; 6] = [27.0, 46.0, 32.0, 22.0, 15.0, 10.0]
+    for i in 0..6 {
+        let jitter = audio.rng_bipolar(mut r.plate.rng)
+        let focus = bell && i < 2
+        let level: f32 = if focus { 0.104 } else if shaft { 0.021 } else { 0.041 }
+        r.modes[i] = Partial {
+            phase: 0.13 * i.to_f32()
+            inc: hz[i] * (1.0 + jitter * 0.005) / SR
+            amp: level * v * (0.78 + 0.22 * jitter)
+            decay: coef_ms(if focus { 114.0 } else { times[i] })
+        }
+    }
+}
+
+/// Damp both the stick resonance and the plate when the drummer grabs the ride.
+priv fn Ride.choke(mut r: Ride) {
+    r.plate.wash_decay = coef_ms(9.0)
+    for i in 0..6 {
+        r.modes[i].decay = coef_ms(4.0)
+    }
+}
+
+/// Blend a short dry tip with the wider, continuously excited plate.
+priv fn Ride.tick(mut r: Ride) -> (f32, f32) {
+    if !r.plate.active { return (0.0, 0.0) }
+    let (l, right) = r.plate.tick()
+    let n = audio.rng_bipolar(mut r.plate.rng)
+    let ping = r.wood.step(.BandPass, n) * r.attack
+    r.attack *= r.decay
+    for i in 0..6 {
+        ping += r.modes[i].tick()
+    }
+    (l + ping * 0.72, right + ping)
+}
+
+/// Which drum a scheduled hit plays.
+@derive(Copy, Eq)
+priv enum Hit {
+    Kick
+    Snare
+    HatClosed
+    HatOpen
+    TomHi
+    TomMid
+    TomLo
+    Crash
+    Ride
+}
+
+/// One hit on the timeline.
+@derive(Copy)
+priv struct Event {
+    frame: u64 = 0
+    hit: Hit = Hit.Kick
+    vel: f32 = 0.8
+}
+
+/// The kit plus a short early-reflection room. No long reverb: close drums, a small room.
+priv struct Kit {
+    kick: Kick = Kick {}
+    snare: Snare = Snare {}
+    hat_c: Hat = Hat {}
+    hat_o: Hat = Hat {}
+    tom_hi: Tom = Tom {}
+    tom_second: Tom = Tom {}
+    tom_mid: Tom = Tom {}
+    tom_lo: Tom = Tom {}
+    crash: Cymbal = Cymbal {}
+    ride: Ride = Ride {}
+    room_l: Vec<f32> = []
+    room_r: Vec<f32> = []
+    room_pos: u64 = 0
+    room_lp_l: f32 = 0.0
+    room_lp_r: f32 = 0.0
+    dc_x_l: f32 = 0.0
+    dc_y_l: f32 = 0.0
+    dc_x_r: f32 = 0.0
+    dc_y_r: f32 = 0.0
+}
+
+/// Empty kit with a 50 ms reflection buffer.
+priv fn Kit.new() -> Kit {
+    Kit {
+        room_l: Vec.filled(2400, 0.0)
+        room_r: Vec.filled(2400, 0.0)
+    }
+}
+
+/// Plays one hit. A closed hat chokes the open hat instead of stacking forever.
+priv fn Kit.trigger(mut kit: Kit, hit: Hit, vel: f32, seed: u64) {
+    match hit {
+        Hit.Kick => kit.kick.trigger(vel, seed)
+        Hit.Snare => kit.snare.trigger(vel, 0.08, seed, false)
+        Hit.HatClosed => {
+            kit.hat_o.choke()
+            kit.hat_c.trigger(vel, false, -0.42, seed)
+        }
+        Hit.HatOpen => {
+            kit.hat_c.choke()
+            kit.hat_o.trigger(vel, true, -0.42, seed)
+        }
+        Hit.TomHi => kit.tom_hi.trigger(126.0, 280.0, vel, 0.42, seed)
+        Hit.TomMid => kit.tom_mid.trigger(93.0, 360.0, vel, -0.15, seed)
+        Hit.TomLo => kit.tom_lo.trigger(72.0, 480.0, vel, -0.36, seed)
+        Hit.Crash => kit.crash.trigger(false, vel, -0.15, seed)
+        Hit.Ride => kit.ride.trigger(vel, seed, false, false)
+    }
+}
+
+/// Reads one early reflection. `delay` is in samples.
+priv fn reflect(buf: [f32], pos: u64, delay: u64) -> f32 {
+    let cap = buf.len()
+    if cap == 0 { return 0.0 }
+    let d = delay % cap
+    let i = (pos + cap - d) % cap
+    buf[i]
+}
+
+/// One stereo sample of the whole kit, with a short room and a DC block on the kick sweep.
+priv fn Kit.tick(mut kit: Kit) -> (f32, f32) {
+    let kick = kit.kick.tick()
+    let (sl, sr) = kit.snare.tick()
+    let (hcl, hcr) = kit.hat_c.tick()
+    let (hol, hor) = kit.hat_o.tick()
+    let (thl, thr) = kit.tom_hi.tick()
+    let (tsl, tsr) = kit.tom_second.tick()
+    let (tml, tmr) = kit.tom_mid.tick()
+    let (tll, tlr) = kit.tom_lo.tick()
+    let (cl, cr) = kit.crash.tick()
+    let (rl, rr) = kit.ride.tick()
+    let dry_l = kick + sl + hcl + hol + thl + tsl + tml + tll + cl + rl
+    let dry_r = kick + sr + hcr + hor + thr + tsr + tmr + tlr + cr + rr
+    let send = sl * 0.14 + sr * 0.14 + (hcl + hol) * 0.06 + (thl + tsl + tml + tll) * 0.1 + cl * 0.18 + rl * 0.1
+    let cap = kit.room_l.len()
+    if cap > 0 {
+        kit.room_l[kit.room_pos] = send
+        kit.room_r[kit.room_pos] = send * 0.92
+    }
+    let tap = reflect(kit.room_l.view_of(), kit.room_pos, 384) * 0.22
+        + reflect(kit.room_l.view_of(), kit.room_pos, 624) * 0.14
+        + reflect(kit.room_r.view_of(), kit.room_pos, 912) * 0.1
+        + reflect(kit.room_l.view_of(), kit.room_pos, 1392) * 0.06
+    let tap_r = reflect(kit.room_r.view_of(), kit.room_pos, 432) * 0.2
+        + reflect(kit.room_r.view_of(), kit.room_pos, 720) * 0.12
+        + reflect(kit.room_l.view_of(), kit.room_pos, 1008) * 0.08
+    if cap > 0 {
+        kit.room_pos = (kit.room_pos + 1) % cap
+    }
+    kit.room_lp_l = kit.room_lp_l + (tap - kit.room_lp_l) * 0.18
+    kit.room_lp_r = kit.room_lp_r + (tap_r - kit.room_lp_r) * 0.18
+    let xl = dry_l + kit.room_lp_l
+    let xr = dry_r + kit.room_lp_r
+    let yl = xl - kit.dc_x_l + 0.995 * kit.dc_y_l
+    let yr = xr - kit.dc_x_r + 0.995 * kit.dc_y_r
+    kit.dc_x_l = xl
+    kit.dc_y_l = yl
+    kit.dc_x_r = xr
+    kit.dc_y_r = yr
+    (yl, yr)
+}
+
+/// Frame of a 16th note at 92 BPM, plus a small nudge in samples so it is not a grid.
+priv fn at(bar: u64, sixteenth: u64, nudge: f32) -> u64 {
+    let step = SR * 60.0 / 92.0 / 4.0
+    let raw = (bar * 16 + sixteenth).to_f32() * step + nudge
+    if raw < 0.0 { 0 } else { raw.to_u64() }
+}
+
+/// Appends one hit. Calls are in time order, so the list stays sorted.
+priv fn place(mut ev: Vec<Event>, bar: u64, sixteenth: u64, hit: Hit, vel: f32, nudge: f32) {
+    ev.push(Event { frame: at(bar, sixteenth, nudge), hit, vel })
+}
+
+/// Places every hit of one 16th, in call order. Nudges stay inside the 16th so the list stays sorted.
+priv fn place_step(mut ev: Vec<Event>, bar: u64, step: u64) {
+    if step == 0 && bar == 0 {
+        place(mut ev, bar, step, Hit.Crash, 0.72, 0.0)
+    }
+    if step == 0 {
+        place(mut ev, bar, step, Hit.Kick, 0.96, 0.0)
+    }
+    if step == 6 && bar == 1 {
+        place(mut ev, bar, step, Hit.Kick, 0.55, 24.0)
+    }
+    if step == 8 {
+        place(mut ev, bar, step, Hit.Kick, 0.78, 18.0)
+    }
+    if step == 3 && bar < 2 {
+        place(mut ev, bar, step, Hit.Snare, 0.2, 8.0)
+    }
+    if step == 4 {
+        place(mut ev, bar, step, Hit.Snare, 0.94, 20.0)
+    }
+    if step == 11 && bar < 2 {
+        place(mut ev, bar, step, Hit.Snare, 0.16, 6.0)
+    }
+    if step == 12 {
+        place(mut ev, bar, step, Hit.Snare, 0.88, 8.0)
+    }
+    if bar == 2 {
+        if step == 0 { place(mut ev, bar, step, Hit.Ride, 0.7, 0.0) }
+        if step == 2 { place(mut ev, bar, step, Hit.Ride, 0.32, 6.0) }
+        if step == 4 { place(mut ev, bar, step, Hit.Ride, 0.55, 4.0) }
+        if step == 6 { place(mut ev, bar, step, Hit.Ride, 0.28, 8.0) }
+        if step == 8 { place(mut ev, bar, step, Hit.Ride, 0.64, 2.0) }
+        if step == 10 { place(mut ev, bar, step, Hit.Ride, 0.3, 6.0) }
+        if step == 12 { place(mut ev, bar, step, Hit.Ride, 0.5, 4.0) }
+        if step == 14 { place(mut ev, bar, step, Hit.Ride, 0.26, 10.0) }
+    } else {
+        if step == 0 { place(mut ev, bar, step, Hit.HatClosed, 0.62, 4.0) }
+        if step == 2 { place(mut ev, bar, step, Hit.HatClosed, 0.38, 4.0) }
+        if step == 4 { place(mut ev, bar, step, Hit.HatClosed, 0.55, 6.0) }
+        if step == 6 { place(mut ev, bar, step, Hit.HatClosed, 0.34, 2.0) }
+        if step == 8 { place(mut ev, bar, step, Hit.HatClosed, 0.58, 4.0) }
+        if step == 10 { place(mut ev, bar, step, Hit.HatClosed, 0.32, 10.0) }
+        if step == 12 { place(mut ev, bar, step, Hit.HatClosed, 0.5, 4.0) }
+        if step == 14 && bar == 3 {
+            place(mut ev, bar, step, Hit.HatClosed, 0.3, 4.0)
+        }
+        if step == 14 && bar != 3 {
+            place(mut ev, bar, step, Hit.HatOpen, 0.62, 12.0)
+        }
+    }
+    if bar == 3 && step == 12 {
+        place(mut ev, bar, step, Hit.TomHi, 0.7, 16.0)
+        place(mut ev, bar, step, Hit.Crash, 0.48, 20.0)
+    }
+    if bar == 3 && step == 13 { place(mut ev, bar, step, Hit.TomHi, 0.62, 4.0) }
+    if bar == 3 && step == 14 { place(mut ev, bar, step, Hit.TomMid, 0.74, 4.0) }
+    if bar == 3 && step == 15 { place(mut ev, bar, step, Hit.TomLo, 0.86, 6.0) }
+}
+
+/// Orders hits by frame. Nudges inside one 16th would otherwise invert the list and stall playback.
+priv fn sort_events(mut ev: Vec<Event>) {
+    let i: u64 = 1
+    while i < ev.len() {
+        let item = ev[i]
+        let j = i
+        while j > 0 && ev[j - 1].frame > item.frame {
+            ev[j] = ev[j - 1]
+            j = j - 1
+        }
+        ev[j] = item
+        i = i + 1
+    }
+}
+
+/// Four bars: a backbeat, ghost notes, an open hat, a ride bar, and a tom fill.
+priv fn schedule() -> Vec<Event> {
+    let ev: Vec<Event> = []
+    for bar in 0..4 {
+        for step in 0..16 {
+            place_step(mut ev, bar, step)
+        }
+    }
+    sort_events(mut ev)
+    ev
+}
+
+/// Renders the preview groove, interleaved stereo, peak-scaled but not limited.
+pub fn render_groove() -> Vec<f32> {
+    let ev = schedule()
+    let tail = (SR * 2.2).to_u64()
+    let frames = at(4, 0, 0.0) + tail
+    let kit = Kit.new()
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    let cursor: u64 = 0
+    let peak: f32 = 0.0
+    for frame in 0..frames {
+        while cursor < ev.len() && ev[cursor].frame <= frame {
+            kit.trigger(ev[cursor].hit, ev[cursor].vel, frame + 17)
+            cursor = cursor + 1
+        }
+        let (l, r) = kit.tick()
+        out.push(l)
+        out.push(r)
+        let a = if l.abs() > r.abs() { l.abs() } else { r.abs() }
+        if a > peak { peak = a }
+    }
+    let scale = if peak > 0.0001 { 0.72 / peak } else { 1.0 }
+    let fade = (SR * 0.04).to_u64()
+    for i in 0..frames {
+        let g = if frames - i < fade {
+            (frames - i).to_f32() / fade.to_f32()
+        } else {
+            1.0
+        }
+        out[i * 2] = out[i * 2] * scale * g
+        out[i * 2 + 1] = out[i * 2 + 1] * scale * g
+    }
+    out
+}
+
+/// Energy of one snare from `from_s` to `to_s`. Used to prove the wires ring.
+priv fn snare_energy(from_s: f32, to_s: f32) -> f32 {
+    let snare = Snare {}
+    snare.trigger(0.9, 0.0, 42, false)
+    let from = (from_s * SR).to_u64()
+    let to = (to_s * SR).to_u64()
+    let acc: f32 = 0.0
+    let n: f32 = 0.0
+    for i in 0..to {
+        let (l, r) = snare.tick()
+        if i >= from {
+            acc = acc + l * l + r * r
+            n = n + 1.0
+        }
+    }
+    if n == 0.0 { 0.0 } else { acc / n }
+}
+
+
+/// Per-instance clock converts the internal 48 kHz kit to the host rate.
+priv struct Player {
+    kit: Kit
+    phase: f64 = 1.0
+    prev_l: f32 = 0.0
+    prev_r: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    seed: u64 = 17
+}
+
+/// Allocate on activation, before audio starts.
+@export("ash_new")
+pub fn create_player() -> u64 {
+    let player = Player { kit: Kit.new() }
+    match std.hot.try_box_new_shared(move player) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+/// Release a stopped player.
+@export("ash_free")
+pub fn destroy_player(handle: u64) -> bool {
+    std.hot.try_box_drop<Player>(handle)
+}
+
+/// Fold AD2 kit slots onto this kit, preserving the separate choke gestures.
+priv fn strike(mut kit: Kit, key: u32, v: f32, seed: u64) {
+    match key {
+        36 => kit.trigger(.Kick, v, seed)
+        37 | 39 | 41 => kit.snare.trigger(v, 0.08, seed, true)
+        38 | 40 | 43 => kit.trigger(.Snare, v, seed)
+        42 | 44 | 75 => kit.tom_hi.trigger(488.0, 19.0, v, 0.08, seed)
+        48 | 49 | 50 | 51 | 52 | 53 => kit.trigger(.HatClosed, v, seed)
+        54 | 55 | 56 | 57 | 58 | 59 => {
+            kit.trigger(.HatOpen, v, seed)
+            kit.hat_o.air_decay = coef_ms(70.0 + (key - 54).to_f32() * 92.0)
+        }
+        45 | 60 | 84 => kit.trigger(.Ride, v, seed)
+        61 | 85 => kit.ride.trigger(v, seed, true, false)
+        62 | 86 => kit.ride.trigger(v, seed, false, true)
+        63 | 87 => kit.ride.choke()
+        65 | 66 => kit.trigger(.TomLo, v, seed)
+        67 | 68 => kit.trigger(.TomMid, v, seed)
+        69 | 70 => kit.tom_second.trigger(109.0, 290.0, v, 0.12, seed)
+        71 | 72 => kit.trigger(.TomHi, v, seed)
+        46 | 77 | 79 | 81 | 89 | 91 | 93 => kit.trigger(.Crash, v, seed)
+        78 | 80 | 82 | 90 | 92 | 94 => kit.crash.wash_decay = coef_ms(9.0)
+        _ => {}
+    }
+}
+
+/// Render demo strokes through the same MIDI map and output saturation as the plugin.
+priv fn audition(notes: [u32], spacing: u64) -> Vec<f32> {
+    let kit = Kit.new()
+    let out: Vec<f32> = []
+    for i in 0..notes.len() {
+        let velocity: f32 = if i % 2 == 0 { 0.68 } else { 0.94 }
+        strike(mut kit, notes[i], velocity, 17 + (i + 1) * 7919)
+        for j in 0..spacing {
+            let (l, r) = kit.tick()
+            let remaining = (notes.len() - i) * spacing - j
+            let fade: f32 = if remaining < 1200 { remaining.to_f32() / 1200.0 } else { 1.0 }
+            out.push(audio.tanh7(l * 0.86) * fade)
+            out.push(audio.tanh7(r * 0.86) * fade)
+        }
+    }
+    out
+}
+
+/// Render up to the next MIDI boundary, or trigger with empty buffers.
+@export("ash_render")
+pub fn process_block(handle: u64, step: f64, key: u32, velocity: f32, mut left: [f32], mut right: [f32]) -> bool {
+    if left.len() != right.len() || !(step > 0.0 && step <= 8.0) { return false }
+    let .Some(p) = std.hot.try_box_take<Player>(handle) else { return false }
+    if key == 255 {
+        p.kit.kick.active = false
+        p.kit.snare.active = false
+        p.kit.hat_c.active = false
+        p.kit.hat_o.active = false
+        p.kit.tom_lo.active = false
+        p.kit.tom_mid.active = false
+        p.kit.tom_hi.active = false
+        p.kit.tom_second.active = false
+        p.kit.crash.active = false
+        p.kit.ride.plate.active = false
+        p.kit.ride.plate.wash_env = 0.0
+        p.kit.crash.wash_env = 0.0
+        for i in 0..p.kit.room_l.len() {
+            p.kit.room_l[i] = 0.0
+            p.kit.room_r[i] = 0.0
+        }
+        p.kit.room_lp_l = 0.0
+        p.kit.room_lp_r = 0.0
+        p.kit.dc_x_l = 0.0
+        p.kit.dc_x_r = 0.0
+        p.kit.dc_y_l = 0.0
+        p.kit.dc_y_r = 0.0
+        p.left = 0.0
+        p.right = 0.0
+        p.phase = 1.0
+    } else if velocity > 0.0 {
+        p.seed = p.seed.wrapping_add(7919)
+        strike(mut p.kit, key, velocity, p.seed)
+    }
+    for i in 0..left.len() {
+        while p.phase >= 1.0 {
+            let (l, r) = p.kit.tick()
+            p.prev_l = p.left
+            p.prev_r = p.right
+            p.left = l
+            p.right = r
+            p.phase -= 1.0
+        }
+        let fraction = p.phase.to_f32()
+        left[i] = audio.tanh7((p.prev_l + (p.left - p.prev_l) * fraction) * 0.86)
+        right[i] = audio.tanh7((p.prev_r + (p.right - p.prev_r) * fraction) * 0.86)
+        p.phase += step
+    }
+    std.hot.try_box_put(handle, move p).is_none()
+}
+
+test "four lowered toms sustain independently" {
+    let k = Kit.new()
+    strike(mut k, 71, 0.9, 15)
+    strike(mut k, 69, 0.9, 16)
+    strike(mut k, 67, 0.9, 17)
+    strike(mut k, 65, 0.9, 18)
+    assert (k.tom_hi.tones[0].inc * SR - 126.0).abs() < 2.0
+    assert (k.tom_second.tones[0].inc * SR - 109.0).abs() < 2.0
+    assert (k.tom_mid.tones[0].inc * SR - 93.0).abs() < 2.0
+    assert (k.tom_lo.tones[0].inc * SR - 72.0).abs() < 1.0
+}
+
+test "ride tip, bell, shaft and choke" {
+    let k = Kit.new()
+    strike(mut k, 60, 0.8, 77)
+    let tip = k.ride.modes[0].amp
+    let wash = k.ride.plate.wash_env
+    strike(mut k, 61, 0.8, 77)
+    assert k.ride.modes[0].amp > tip
+    assert k.ride.plate.wash_env > wash
+    strike(mut k, 62, 0.8, 77)
+    assert k.ride.modes[0].amp < tip
+    strike(mut k, 63, 1.0, 77)
+    for i in 0..4800 {
+        let (l, r) = k.ride.tick()
+        assert std.f32.is_finite(l) && std.f32.is_finite(r)
+    }
+    assert !k.ride.plate.active
+}
+
+test "AD2 hits, choke, unmapped silence and invalid handles" {
+    let kit = Kit.new()
+    strike(mut kit, 35, 1.0, 7)
+    assert !kit.kick.active
+    strike(mut kit, 42, 0.8, 8)
+    assert !kit.hat_c.active && kit.tom_hi.active
+    strike(mut kit, 77, 1.0, 9)
+    assert kit.crash.active
+    strike(mut kit, 78, 1.0, 10)
+    assert kit.crash.wash_decay < 0.999
+    assert !destroy_player(0)
+}

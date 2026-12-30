@@ -1,0 +1,209 @@
+/// Ashkit studio portrait. Static lighting plate for an interactive instrument.
+namespace bloodshot.ashroom
+
+/// Express positions in studio coordinates.
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x,y,z) }
+
+/// Cross-section of a turned bronze cymbal.
+priv fn p(r: f32, h: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r,h) }
+
+/// Bundle the geometry shared by all strokes.
+@derive(Copy)
+pub struct Room {
+    priv shell: bloodshot.MeshId
+    priv rim: bloodshot.MeshId
+    priv stand: bloodshot.MeshId
+    priv bronze: bloodshot.MeshId
+    priv sweep: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+    priv shell_light: bloodshot.MeshId
+    priv power: f32
+}
+
+/// Place hardware between two anchors.
+priv fn tube(mut m: bloodshot.Mesh3D, a: bloodshot.V3, b: bloodshot.V3, r: f32) {
+    m.push_tube(a,b,bloodshot.TubeOptions { r0: r, r1: r, segments: 12, cap: true })
+}
+
+/// Tripod with telescoping riser and a boom.
+priv fn support(mut m: bloodshot.Mesh3D, x: f32, z: f32, top: bloodshot.V3) {
+    let pivot = v(x,top.y-0.44,z)
+    tube(mut m,v(x,0.06,z),pivot,0.027)
+    tube(mut m,pivot,top,0.018)
+    for i in 0..3 {
+        let a = 0.4 + i.to_f32()*2.0944
+        let foot = v(x+0.57*std.f32.cos(a),0.025,z+0.57*std.f32.sin(a))
+        tube(mut m,v(x,0.58,z),foot,0.022)
+        tube(mut m,v(x,0.20,z),foot,0.012)
+    }
+    for i in 0..4 {
+        let h = 0.56 + i.to_f32()*(pivot.y-0.56)/3.0
+        tube(mut m,v(x,h-0.038,z),v(x,h+0.038,z),0.052)
+    }
+}
+
+/// Tension rods, lug casings and square tuning bolts, in local shell space.
+priv fn fittings() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..10 {
+        let a = i.to_f32()*0.62831853
+        let x = 1.032*std.f32.cos(a)
+        let z = 1.032*std.f32.sin(a)
+        tube(mut m,v(x,-0.51,z),v(x,0.51,z),0.016)
+        for side in 0..2 {
+            let sign: f32 = if side == 0 { -1.0 } else { 1.0 }
+            tube(mut m,v(x,sign*0.19,z),v(x,sign*0.356,z),0.052)
+            tube(mut m,v(x,sign*0.47,z),v(x,sign*0.536,z),0.037)
+        }
+    }
+    m
+}
+
+/// Polished steel catches the two strip lights.
+priv fn steel() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.65,0.69,0.73), metallic: 1.0, roughness: 0.19 }
+}
+
+/// Construct each drum about its local Y axis so the kick can face the camera.
+priv fn drum(r: Room, mut s: bloodshot.Scene3D, pose: bloodshot.Transform3D, radius: f32, depth: f32, kick: bool) {
+    let red = bloodshot.Material3D {
+        albedo: v(0.20,0.004,0.011), roughness: 0.27, clearcoat: 0.88, coat_roughness: 0.135
+    }
+    s.instance(r.shell,pose.scaled(radius,depth,radius),red)
+    s.instance(r.stand,pose.scaled(radius,depth,radius),steel())
+    for i in 0..2 {
+        let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let edge = pose.compose(bloodshot.Transform3D.at(v(0.0,sign*depth*0.5,0.0)))
+        s.instance(r.rim,edge.scaled(radius,if kick { 1.6 } else { 1.0 },radius),steel())
+    }
+    let skin = pose.compose(bloodshot.Transform3D.at(v(0.0,depth*0.5+0.006,0.0)))
+    let tint = if kick { v(0.011,0.012,0.015) } else { v(0.44,0.415,0.385) }
+    s.instance(r.shell,skin.scaled(radius*0.98,0.009,radius*0.98),bloodshot.Material3D { albedo: tint, roughness: 0.51 })
+}
+
+/// Thin turned bronze with concentric lathe marks.
+priv fn cymbal() -> bloodshot.Mesh3D {
+    let profile: Vec<bloodshot.Profile3D> = [p(0.0,0.13),p(0.14,0.12),p(0.225,0.076)]
+    for i in 0..101 {
+        let t = i.to_f32()/100.0
+        let groove: f32 = if i % 2 == 0 { 0.00055 } else { 0.0 }
+        profile.push(p(0.228+0.772*t,0.075*(1.0-t)*(1.0-0.48*t)+groove))
+    }
+    profile.push(p(1.0,-0.006))
+    profile.push(p(0.0,-0.008))
+    bloodshot.Mesh3D.lathe(profile,112)
+}
+
+/// Position a cymbal, felt washer and locking nut.
+priv fn brass(r: Room, mut s: bloodshot.Scene3D, center: bloodshot.V3, size: f32, tilt: f32, hats: bool) {
+    let pose = bloodshot.Transform3D.at(center).pitch(tilt)
+    let alloy = bloodshot.Material3D { albedo: v(0.69,0.37,0.105), metallic: 0.92, roughness: 0.38 }
+    s.instance(r.bronze,pose.scaled(size,size,size),alloy)
+    if hats {
+        let low = pose.compose(bloodshot.Transform3D.at(v(0.0,-0.069,0.0)))
+        s.instance(r.bronze,low.scaled(size,size,size),alloy)
+    }
+    let top = pose.compose(bloodshot.Transform3D.at(v(0.0,0.14*size,0.0)))
+    s.instance(r.shell,top.scaled(0.083,0.06,0.083),bloodshot.Material3D { albedo: v(0.014,0.012,0.011) })
+    s.instance(r.shell,top.scaled(0.024,0.22,0.024),steel())
+}
+
+/// Frame the complete kit from a raised audience position.
+priv fn portrait(r: Room, mut s: bloodshot.Scene3D) {
+    let aim = v(0.0,1.56,0.0)
+    let camera = bloodshot.Camera3D { eye: v(0.0,9.3,12.0), target: aim, fov_y_deg: 21.7, focus_distance: 14.28 }
+    s.begin(camera,bloodshot.Trace3D {
+        spp: 48u32, bounces: 5u32, sample_key: .Some(431u64), denoise_passes: 3u32
+        coverage_filter: 0.55, environment: v(0.045,0.05,0.064), exposure: 1.0
+    })
+    s.instance(r.sweep,bloodshot.Transform3D {},bloodshot.Material3D { albedo: v(0.013,0.015,0.021), roughness: 0.8 })
+    s.instance(r.card,bloodshot.Transform3D {},steel())
+    drum(r,mut s,bloodshot.Transform3D.at(v(0.0,1.03,0.55)).pitch(1.5707963),1.0,1.63,true)
+    drum(r,mut s,bloodshot.Transform3D.at(v(-0.88,2.38,-0.59)).pitch(0.16),0.53,0.78,false)
+    drum(r,mut s,bloodshot.Transform3D.at(v(0.39,2.35,-0.64)).pitch(0.13),0.61,0.85,false)
+    drum(r,mut s,bloodshot.Transform3D.at(v(1.84,1.96,-0.56)).pitch(0.09),0.71,1.0,false)
+    drum(r,mut s,bloodshot.Transform3D.at(v(2.23,1.0,1.01)),0.85,1.24,false)
+    drum(r,mut s,bloodshot.Transform3D.at(v(-1.92,1.39,0.95)).pitch(0.10),0.76,0.49,false)
+    brass(r,mut s,v(-2.51,3.04,-0.58),1.035,0.08,false)
+    brass(r,mut s,v(3.04,3.18,-1.03),1.14,0.036,false)
+    brass(r,mut s,v(-3.23,2.10,0.8),0.73,0.025,true)
+    let up = v(0.0,1.0,0.0)
+    s.area_light(r.shell_light,v(-3.55,6.8,3.2),aim,up,3.2,3.7,v(410.0,350.0,300.0))
+    s.area_light(r.shell_light,v(1.0,5.7,-3.9),aim,up,3.8,0.88,v(216.0,246.0,310.0))
+    s.area_light(r.shell_light,v(-4.3,3.9,-2.8),aim,up,0.65,3.0,v(212.0,42.0,21.0))
+    s.area_light(r.shell_light,v(4.6,2.44,4.2),aim,up,1.05,3.8,v(r.power,r.power*0.85,r.power*0.8))
+}
+
+impl bloodshot.Painter for Room {
+    /// Sample the static product photograph.
+    fn draw(r: Room, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("Ashkit",ui.Box { w: .Fill, h: .Fill }) { mut _v =>
+            portrait(r,mut stage.scene3d)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.05, bloom_intensity: 0.018, vignette: 0.25 })
+        }
+    }
+}
+
+/// Group chrome parts into one mesh to bound draw calls.
+priv fn hardware() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    support(mut m,-2.54,-0.94,v(-2.51,3.04,-0.58))
+    support(mut m,3.16,-0.8,v(3.04,3.18,-1.03))
+    support(mut m,-3.23,0.8,v(-3.23,2.10,0.8))
+    support(mut m,-1.92,0.95,v(-1.92,1.39,0.95))
+    support(mut m,1.84,-0.56,v(1.84,1.96,-0.56))
+    for i in 0..3 {
+        let a = 0.32+i.to_f32()*2.0944
+        let x = std.f32.cos(a)
+        let z = std.f32.sin(a)
+        tube(mut m,v(2.23+0.86*x,1.18,1.01+0.86*z),v(2.23+1.0*x,0.02,1.01+1.0*z),0.026)
+    }
+    for i in 0..2 {
+        let dir: f32 = if i == 0 { -1.0 } else { 1.0 }
+        tube(mut m,v(dir*0.88,0.74,1.1),v(dir*1.28,0.02,1.44),0.034)
+        tube(mut m,v(0.0,1.8,-0.19),v(dir*0.64,2.3,-0.52),0.046)
+    }
+    m
+}
+
+/// Build the reusable still scene.
+priv fn film(power: f32) -> bloodshot.Scene<Room> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Room {
+        shell: g.add(bloodshot.Mesh3D.cylinder(1.0,1.0,112,true))
+        rim: g.add(bloodshot.Mesh3D.ring(0.941,1.03,0.078,0.012,96))
+        stand: g.add(fittings())
+        bronze: g.add(cymbal())
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(30.0,10.0,-8.0,3.6,12.0))
+        card: g.add(hardware())
+        shell_light: g.add(bloodshot.Mesh3D.panel())
+        power
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Portrait")
+    seq.seek(bloodshot.ms(100))
+    bloodshot.Scene<Room> {
+        title: "Ashkit", duration_ns: bloodshot.ms(100), rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+/// Register fill intensity for exposure checks.
+priv fn controls(mut params: bloodshot.FilmParams) -> Result<f32,bloodshot.Error> {
+    try {
+        let value = params.float(bloodshot.FloatParam { name: "fill", domain: .Look, initial: 165.0, min: 1.0, max: 700.0, help: "Front strip flux" })?
+        .Ok(value.to_f32())
+    } catch { e => .Err(e) }
+}
+
+/// Forward scene construction diagnostics to the CLI.
+priv fn build(power: f32) -> Result<bloodshot.Scene<Room>,bloodshot.Error> {
+    try { .Ok(film(power)?) } catch { e => .Err(e) }
+}
+
+/// Render the plate with the Bloodshot host.
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        bloodshot.run_parametric_cli(std.os.args(),controls,build)
+    }
+}
