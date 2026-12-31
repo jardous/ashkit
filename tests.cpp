@@ -1,6 +1,69 @@
 #include <gtest/gtest.h>
 #include "host.cpp"
 
+/** @brief Switch before a mouse audition, clear tails and retain the selection on reset. */
+TEST(Audio, KitSelection){
+ for(int i:{0,1,4,5,6,7,8}){
+   Engine e;
+   ASSERT_TRUE(e.start(48000));
+   float left[2048],right[2048],original[2048];
+   e.l=left;e.r=right;
+   e.request=1u<<i;e.begin(2048);e.until(2048);
+   std::copy_n(left,2048,original);
+   e.selectKit(true);e.request=1u<<i;e.begin(2048);e.until(2048);
+   EXPECT_TRUE(e.applied);
+   double energy=0,difference=0;
+   for(int j=0;j<2048;++j){
+     energy+=left[j]*left[j];
+     difference+=std::abs(left[j]-original[j]);
+   }
+   EXPECT_GT(energy,.001);
+   EXPECT_GT(difference,.01);
+   e.reset();e.begin(2048);e.until(2048);
+   EXPECT_TRUE(e.applied);
+   for(float x:left)ASSERT_EQ(x,0);
+   e.selectKit(false);e.begin(2048);e.until(2048);
+   EXPECT_FALSE(e.applied);
+ }
+}
+
+/** @brief Check CLAP serialization and malformed project data. */
+TEST(State, Recall){
+ Instrument a;
+ a.api.plugin_data=&a;
+ uint8_t byte=0;
+ clap_ostream_t out{&byte,[](const clap_ostream_t*s,const void*v,uint64_t)->int64_t{
+   *static_cast<uint8_t*>(s->ctx)=*static_cast<const uint8_t*>(v);return 1;
+ }};
+ clap_istream_t in{&byte,[](const clap_istream_t*s,void*v,uint64_t)->int64_t{
+   *static_cast<uint8_t*>(v)=*static_cast<uint8_t*>(s->ctx);return 1;
+ }};
+ a.engine.bloodshot=true;
+ ASSERT_TRUE(state.save(&a.api,&out));
+ a.engine.bloodshot=false;
+ ASSERT_TRUE(state.load(&a.api,&in));
+ EXPECT_TRUE(a.engine.bloodshot.load());
+ byte=2;EXPECT_FALSE(state.load(&a.api,&in));
+ EXPECT_TRUE(a.engine.bloodshot.load());
+}
+
+/** @brief Verify LV2 host control changes and editor writes in both directions. */
+TEST(State, Lv2Kit){
+ Engine e;
+ ASSERT_TRUE(e.start(48000));
+ float choice=1,left[32],right[32];
+ lv.connect_port(&e,1,left);lv.connect_port(&e,2,right);lv.connect_port(&e,3,&choice);
+ lv.run(&e,32);EXPECT_TRUE(e.applied);
+ Editor ui(e);
+ ui.controller=&choice;
+ ui.writePort=[](void*ctx,uint32_t port,uint32_t size,uint32_t format,const void*data){
+   EXPECT_EQ(port,3u);EXPECT_EQ(size,sizeof(float));EXPECT_EQ(format,0u);
+   *static_cast<float*>(ctx)=*static_cast<const float*>(data);
+ };
+ e.selectKit(false);flushKit(&ui);lv.run(&e,32);
+ EXPECT_EQ(choice,0);EXPECT_FALSE(e.applied);
+}
+
 /** @brief Exercise cross-thread activation, exact offsets and reset at common rates. */
 TEST(Audio, Timing){
  for(double rate:{44100.,48000.,96000.}){
@@ -73,7 +136,14 @@ TEST(Editor, Audition){
    click.xbutton.x=276;click.xbutton.y=320;
    XSendEvent(d,editor.w,False,ButtonPressMask,&click);XSync(d,false);
    for(int i=0;i<100&&!bus.request.load();i++)std::this_thread::sleep_for(std::chrono::milliseconds(5));
-   EXPECT_EQ(bus.request.load(),1u<<9);
+    EXPECT_EQ(bus.request.load(),1u<<9);
+    click.xbutton.x=160;click.xbutton.y=560;
+    XSendEvent(d,editor.w,False,ButtonPressMask,&click);XSync(d,false);
+    for(int i=0;i<100&&!bus.bloodshot.load();i++)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_TRUE(bus.bloodshot.load());
+    EXPECT_EQ(bus.request.load(),1u<<9);
+    EXPECT_EQ(kitButton(60,560),0);
+    EXPECT_EQ(kitButton(114,560),-1);
  }
  XCloseDisplay(d);
 }

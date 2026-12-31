@@ -433,6 +433,8 @@ priv fn Tom.tick(mut t: Tom) -> (f32, f32) {
 
 /// Crash or ride. Many inharmonic partials plus a short stick-on-metal noise, not a bell.
 priv struct Cymbal {
+    bronze: bool = false
+    brightness: [f32; 8] = [1.0; 8]
     active: bool = false
     bands: [audio.CytomicSvf; 16] = [audio.CytomicSvf {}; 16]
     wash: audio.CytomicSvf = audio.CytomicSvf {}
@@ -460,7 +462,18 @@ priv fn Cymbal.trigger(mut c: Cymbal, ride: bool, vel: f32, pan: f32, seed: u64)
     c.pan = pan
     c.gain = if ride { 0.21 } else { 0.28 }
     let base = if ride { 355.0 } else { 280.0 }
+    if c.bronze && (!ride || c.gate == 0.0) {
+        // Adapt Bloodshot's bowed bronze to a struck plate with a shared attack.
+        let ratios: [f32; 8] = [1.0, 1.481, 2.636, 3.157, 4.093, 5.74, 6.863, 9.312]
+        for i in 0..8 {
+            let hz = base * ratios[i] * (1.0 + j * 0.004)
+            c.bands[2 * i] = audio.CytomicSvf.new(hz, 33.0)
+            c.bands[2 * i + 1] = audio.CytomicSvf.new(hz * (1.005 + i.to_f32() * 0.001), 33.0)
+        }
+    }
+    if c.bronze { c.brightness = [1.0; 8] }
     for i in 0..16 {
+        if c.bronze { break }
         let hz = base * cym_ratio(i) * (1.0 + j * 0.004)
         let clamped = if hz > 16000.0 { 16000.0 } else { hz }
         if !ride || c.gate == 0.0 {
@@ -480,7 +493,16 @@ priv fn Cymbal.tick(mut c: Cymbal) -> (f32, f32) {
     c.gate = audio.clamp_f32(c.gate + 0.08, 0.0, 1.0)
     let l = 0.0
     let r = 0.0
+    if c.bronze {
+        for i in 0..8 {
+            let drive = audio.rng_bipolar(mut c.rng) * c.wash_env * c.brightness[i]
+            l += c.bands[2 * i].step(.BandPass, drive) * 0.26
+            r += c.bands[2 * i + 1].step(.BandPass, drive) * 0.26
+            c.brightness[i] *= 1.0 - i.to_f32() * 0.000009
+        }
+    }
     for i in 0..16 {
+        if c.bronze { break }
         // Independent, continuously excited bands keep the tail diffuse.
         let excitation = audio.rng_bipolar(mut c.rng)
         let y = c.bands[i].step(.BandPass, excitation) * c.wash_env * 0.075
@@ -578,6 +600,8 @@ priv struct Event {
 
 /// The kit plus a short early-reflection room. No long reverb: close drums, a small room.
 priv struct Kit {
+    bloodshot: bool = false
+    cinema: audio.CinemaDrum = audio.CinemaDrum {}
     kick: Kick = Kick {}
     snare: Snare = Snare {}
     hat_c: Hat = Hat {}
@@ -640,6 +664,10 @@ priv fn reflect(buf: [f32], pos: u64, delay: u64) -> f32 {
 /// One stereo sample of the whole kit, with a short room and a DC block on the kick sweep.
 priv fn Kit.tick(mut kit: Kit) -> (f32, f32) {
     let kick = kit.kick.tick()
+    let (bass_l, bass_r) = if kit.bloodshot && !kit.cinema.drained {
+        let (l, r, _, _) = kit.cinema.step(false)
+        (l, r)
+    } else { (kick, kick) }
     let (sl, sr) = kit.snare.tick()
     let (hcl, hcr) = kit.hat_c.tick()
     let (hol, hor) = kit.hat_o.tick()
@@ -649,8 +677,8 @@ priv fn Kit.tick(mut kit: Kit) -> (f32, f32) {
     let (tll, tlr) = kit.tom_lo.tick()
     let (cl, cr) = kit.crash.tick()
     let (rl, rr) = kit.ride.tick()
-    let dry_l = kick + sl + hcl + hol + thl + tsl + tml + tll + cl + rl
-    let dry_r = kick + sr + hcr + hor + thr + tsr + tmr + tlr + cr + rr
+    let dry_l = bass_l + sl + hcl + hol + thl + tsl + tml + tll + cl + rl
+    let dry_r = bass_r + sr + hcr + hor + thr + tsr + tmr + tlr + cr + rr
     let send = sl * 0.14 + sr * 0.14 + (hcl + hol) * 0.06 + (thl + tsl + tml + tll) * 0.1 + cl * 0.18 + rl * 0.1
     let cap = kit.room_l.len()
     if cap > 0 {
@@ -860,6 +888,14 @@ pub fn destroy_player(handle: u64) -> bool {
 
 /// Fold AD2 kit slots onto this kit, preserving the separate choke gestures.
 priv fn strike(mut kit: Kit, key: u32, v: f32, seed: u64) {
+    if kit.bloodshot && (key == 36 || (key >= 65 && key <= 72)) {
+        // Keep the four toms distinct below CinemaDrum's 110 Hz ceiling.
+        let roots: [f32; 5] = [46.0, 60.0, 74.0, 90.0, 108.0]
+        let tails: [f32; 5] = [550.0, 620.0, 510.0, 410.0, 340.0]
+        let slot: u64 = if key == 36 { 0 } else { 1 + (key.to_u64() - 65) / 2 }
+        kit.cinema.trigger(roots[slot], v, tails[slot], 0.83, 0.44, 0.0, seed, audio.SubPhaseLock {})
+        return
+    }
     match key {
         36 => kit.trigger(.Kick, v, seed)
         37 | 39 | 41 => kit.snare.trigger(v, 0.08, seed, true)
@@ -968,7 +1004,14 @@ priv fn audition(notes: [u32], spacing: u64) -> Vec<f32> {
 pub fn process_block(handle: u64, step: f64, key: u32, velocity: f32, mut left: [f32], mut right: [f32]) -> bool {
     if left.len() != right.len() || !(step > 0.0 && step <= 8.0) { return false }
     let .Some(p) = std.hot.try_box_take<Player>(handle) else { return false }
-    if key == 255 {
+    // Out-of-band commands leave all MIDI keys available to the player.
+    if key == 254 || key == 255 {
+        if key == 254 {
+            p.kit.bloodshot = velocity > 0.5
+            p.kit.crash.bronze = p.kit.bloodshot
+            p.kit.ride.plate.bronze = p.kit.bloodshot
+        }
+        p.kit.cinema.reset()
         p.kit.kick.active = false
         p.kit.snare.active = false
         p.kit.hat_c.active = false

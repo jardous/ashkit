@@ -3,6 +3,8 @@
 @prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 @prefix midi: <http://lv2plug.in/ns/ext/midi#> .
 @prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 
 <urn:ashkit:drums> a lv2:Plugin, lv2:InstrumentPlugin ;
     doap:name "Ashkit" ;
@@ -19,9 +21,17 @@
     ], [
         a lv2:OutputPort, lv2:AudioPort ;
         lv2:index 2 ; lv2:symbol "right" ; lv2:name "Right"
+    ], [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 3 ; lv2:symbol "kit" ; lv2:name "Kit" ;
+        lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1 ;
+        lv2:portProperty lv2:integer, lv2:enumeration ;
+        lv2:scalePoint [ rdfs:label "Ashkit" ; rdf:value 0 ],
+                       [ rdfs:label "Bloodshot" ; rdf:value 1 ]
     ] .
 
 <urn:ashkit:editor> a ui:X11UI ;
     ui:binary <Ashkit.so> ;
-    lv2:requiredFeature ui:parent, <http://lv2plug.in/ns/ext/instance-access> ;
+    lv2:extensionData ui:idleInterface ;
+    lv2:requiredFeature ui:parent, ui:idleInterface, <http://lv2plug.in/ns/ext/instance-access> ;
     lv2:optionalFeature ui:fixedSize .

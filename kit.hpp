@@ -55,9 +55,26 @@ void drawKit(cairo_t*c){
  cairo_restore(c);
  ink(c,0x101115);cairo_rectangle(c,0,540,W,40);cairo_fill(c);
  ink(c,0x38383c);cairo_rectangle(c,0,540,W,1);cairo_fill(c);
- label(c,24,565,12,0xe3ded9,"ASHKIT");
- label(c,103,565,11,0xacaaad,"STUDIO   /   01");
  label(c,789,565,11,0xbfbabd,"AD2   /   DEFAULT MAP");
+}
+
+/** @brief Return the selected kit or -1 outside the two footer buttons. */
+int kitButton(int x,int y){
+ if(y<547||y>=574)return -1;
+ if(x>=14&&x<112)return 0;
+ if(x>=116&&x<226)return 1;
+ return -1;
+}
+
+/** @brief Show the live selection independently of the cached artwork. */
+void drawSelector(cairo_t*c,bool bloodshot){
+ cairo_select_font_face(c,"Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_BOLD);
+ for(int i=0;i<2;++i){
+   bool active=i==int(bloodshot);
+   ink(c,active?0x992536:0x303036);
+   cairo_rectangle(c,i?116:14,547,i?110:98,27);cairo_fill(c);
+   label(c,i?132:38,565,11,active?0xffffff:0xccc8c6,i?"BLOODSHOT":"ASHKIT");
+ }
 }
 
 /** @brief Illuminate just the playing surface, with a quiet outline under the cursor. */
@@ -68,9 +85,11 @@ void highlight(cairo_t*c,unsigned lights,int hover){
    bool hit=lights&mask;
    if(!hit&&(hover<0||!(mask&(1u<<hover))))continue;
    if(hit)for(int i=0;i<12;i++)if(lights&mask&(1u<<i))selected=i;
-   cairo_save(c);
-   cairo_translate(c,p.x,p.y);cairo_rotate(c,p.angle);cairo_scale(c,p.w,p.h);
-   cairo_arc(c,0,0,.97,0,6.28318531);
+    cairo_save(c);
+    cairo_translate(c,p.x,p.y);cairo_rotate(c,p.angle);cairo_scale(c,p.w,p.h);
+    // Keep the label's text cursor from connecting to the drum outline.
+    cairo_new_path(c);
+    cairo_arc(c,0,0,.97,0,6.28318531);
    auto*light=cairo_pattern_create_radial(0,0,0,0,0,1);
    cairo_pattern_add_color_stop_rgba(light,0,1,.85,.58,hit?.54:.06);
    cairo_pattern_add_color_stop_rgba(light,1,1,.53,.27,0);

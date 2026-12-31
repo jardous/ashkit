@@ -7,7 +7,11 @@ engine and the interactive X11 editor to the host.
 
 ## Listen
 
-Press Play to hear the full kit at 96 BPM. The four-bar groove ends with a
+[Watch Ashkit and Bloodshot switch kits](demos/kit-comparison.mp4) or
+[listen in 24-bit stereo](demos/kit-comparison.wav). The 34-second comparison
+plays the same individual hits and 96 BPM groove on both kits, with loudness matched.
+
+Press Play below to hear the original kit at 96 BPM. The four-bar groove ends with a
 descending fill across all four toms.
 
 https://github.com/user-attachments/assets/9415a3ea-88f7-4cfe-8a65-ae4234d279ce
@@ -63,6 +67,16 @@ in REAPER and add **CLAPi: Ashkit** or **LV2i: Ashkit** to a track. The LV2
 editor needs a host that supports instance access.
 
 ## Play
+
+Choose **Ashkit** (the original default) or **Bloodshot** in the bottom left
+of the editor. Switching clears ringing notes at the next audio block. Both
+kits use the same AD2 map. CLAP saves the choice with the project and LV2
+exposes a Kit control.
+
+Bloodshot uses the `audio.CinemaDrum` model from the [Aorta film](https://github.com/AdelFetner/aorta/pull/65)
+for the kick and four toms. The crash and ride adapt Bloodshot's bowed bronze
+to stick hits with detuned resonator pairs. Snare, sidestick and hats retain
+Ashkit's articulations.
 
 Click any drum or cymbal. The snare head plays a center hit, the left rim
 plays a sidestick and the right rim plays a rimshot. The upper half of the

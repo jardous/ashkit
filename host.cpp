@@ -40,8 +40,19 @@ int pad(int n){
 
 struct Bus {
  std::atomic<unsigned> request{},flash{};
+ std::atomic<bool> bloodshot{};
+ const clap_host_t* host{};
+ std::atomic<int> pendingKit{-1};
+ /** @brief Notify the DAW on its main thread when the editor changes kits. */
+ void selectKit(bool value){
+   if(bloodshot.exchange(value)==value)return;
+   if(host)host->request_callback(host);
+   else pendingKit.store(value);
+ }
 };
 struct Engine:Bus{
+ const float* kitPort{};
+ bool applied{};
  uint64_t id{};
  double step{};
  float *l{},*r{};
@@ -56,6 +67,7 @@ struct Engine:Bus{
    if(!std::isfinite(rate)||rate<8000||rate>384000)return false;
    step=48000/rate;
    id=ash_new();
+   applied=false;
    return id!=0;
  }
  /** @brief Release the player once. */
@@ -87,6 +99,9 @@ struct Engine:Bus{
  /** @brief Consume pending mouse auditions at the next block boundary. */
  void begin(unsigned frames){
    pos=0;count=frames;
+   bool selected=bloodshot.load();
+   if(selected!=applied&&ash_render(id,step,254,selected?1.f:0.f,nullptr,0,nullptr,0))
+     applied=selected;
    unsigned bits=request.exchange(0);
    for(int i=0;i<12;i++)if(bits&(1u<<i))hit(0,pads[i].key,.82f);
  }
@@ -102,6 +117,8 @@ void label(cairo_t*c,int x,int y,int size,unsigned color,const char*s){
 
 struct Editor {
  Bus& bus;
+ LV2UI_Write_Function writePort{};
+ LV2UI_Controller controller{};
  Display*d{};
  Window w{};
  std::atomic<bool> visible{true};
@@ -134,7 +151,7 @@ struct Editor {
    drawKit(canvas);cairo_destroy(canvas);
    int hover=-1,last=-1;
    unsigned prev=~0u,hold[12]{};
-   bool shown=true;
+    bool shown=true,previousKit=false;
    pollfd fd{ConnectionNumber(d),POLLIN,0};
    while(!token.stop_requested()){
      while(XPending(d)){
@@ -143,7 +160,9 @@ struct Editor {
        if(e.type==Expose)prev=~0u;
        if(e.type==LeaveNotify)hover=-1;
        if(e.type==MotionNotify)hover=target(e.xmotion.x,e.xmotion.y);
-       if(e.type==ButtonPress&&e.xbutton.button==Button1){
+        if(e.type==ButtonPress&&e.xbutton.button==Button1){
+          int choice=kitButton(e.xbutton.x,e.xbutton.y);
+          if(choice>=0){bus.selectKit(choice==1);continue;}
          hover=target(e.xbutton.x,e.xbutton.y);
          if(hover>=0){
            unsigned bit=1u<<hover;
@@ -161,8 +180,10 @@ struct Editor {
        if(fresh&(1u<<i))hold[i]=5;
        if(hold[i]){lights|=1u<<i;--hold[i];}
      }
-     if(lights!=prev||last!=hover){
-       cairo_push_group(c);cairo_set_source_surface(c,art,0,0);cairo_paint(c);
+      bool selected=bus.bloodshot.load();
+      if(lights!=prev||last!=hover||selected!=previousKit){
+        cairo_push_group(c);cairo_set_source_surface(c,art,0,0);cairo_paint(c);
+        drawSelector(c,selected);previousKit=selected;
        highlight(c,lights,hover);cairo_pop_group_to_source(c);cairo_paint(c);
        XFlush(d);prev=lights;last=hover;
      }
@@ -180,6 +201,25 @@ struct Instrument {
 };
 /** @brief Get the instance owned by this CLAP descriptor. */
 Instrument& instance(P p){return *static_cast<Instrument*>(p->plugin_data);}
+/** @brief Store one byte per instance so DAW projects recall their kit. */
+bool saveKit(P p,const clap_ostream_t*out){
+ uint8_t value=instance(p).engine.bloodshot.load();
+ return out->write(out,&value,1)==1;
+}
+/** @brief Reject invalid state without changing the current selection. */
+bool loadKit(P p,const clap_istream_t*in){
+ uint8_t value{};
+ if(in->read(in,&value,1)!=1||value>1)return false;
+ instance(p).engine.bloodshot.store(value==1);
+ return true;
+}
+const clap_plugin_state_t state{saveKit,loadKit};
+/** @brief Mark editor changes on the CLAP main thread. */
+void notifyHost(P p){
+ auto*h=instance(p).engine.host;
+ if(auto*s=static_cast<const clap_host_state_t*>(h->get_extension(h,CLAP_EXT_STATE)))
+   s->mark_dirty(h);
+}
 /** @brief CLAP embedded X11 lifecycle. */
 const clap_plugin_gui_t gui{
  [](P,const char*a,bool floating){return !floating&&a&&!strcmp(a,CLAP_WINDOW_API_X11);},
@@ -235,6 +275,7 @@ clap_process_status process(P p,const clap_process_t*b){
 }
 /** @brief Expose the editor and bus layouts to REAPER. */
 const void* extension(P,const char*id){
+ if(!strcmp(id,CLAP_EXT_STATE))return &state;
  if(!strcmp(id,CLAP_EXT_GUI))return &gui;
  if(!strcmp(id,CLAP_EXT_AUDIO_PORTS))return &audioPorts;
  if(!strcmp(id,CLAP_EXT_NOTE_PORTS))return &notePorts;
@@ -246,13 +287,14 @@ const clap_plugin_descriptor_t desc={CLAP_VERSION,"local.ashkit.drums","Ashkit",
 const clap_plugin_factory_t factory{
  [](const clap_plugin_factory_t*){return 1u;},
  [](const clap_plugin_factory_t*,uint32_t i){return i?nullptr:&desc;},
- [](const clap_plugin_factory_t*,const clap_host_t*,const char*name)->P{
+ [](const clap_plugin_factory_t*,const clap_host_t*host,const char*name)->P{
    if(strcmp(name,desc.id))return nullptr;
    auto*i=new Instrument;
+   i->engine.host=host;
    i->api={&desc,i,[](P){return true;},[](P p){delete &instance(p);},
     [](P p,double rate,uint32_t,uint32_t){return instance(p).engine.start(rate);},
     [](P p){instance(p).engine.stop();},[](P){return true;},[](P){},
-    [](P p){instance(p).engine.reset();},process,extension,[](P){}};
+     [](P p){instance(p).engine.reset();},process,extension,notifyHost};
    return &i->api;
  }};
 
@@ -274,28 +316,43 @@ const LV2_Descriptor lv{
    auto&e=*static_cast<Engine*>(h);
    if(!n)e.seq=static_cast<LV2_Atom_Sequence*>(v);
    if(n==1)e.l=static_cast<float*>(v);
-   if(n==2)e.r=static_cast<float*>(v);
+    if(n==2)e.r=static_cast<float*>(v);
+    if(n==3)e.kitPort=static_cast<const float*>(v);
  },
  [](void*h){static_cast<Engine*>(h)->reset();},
  [](void*h,uint32_t frames){
-   auto&e=*static_cast<Engine*>(h);
-   e.begin(frames);
+    auto&e=*static_cast<Engine*>(h);
+    if(e.kitPort&&e.pendingKit.load()<0)e.bloodshot.store(*e.kitPort>=.5f);
+    e.begin(frames);
    if(e.seq){LV2_ATOM_SEQUENCE_FOREACH(e.seq,event){
      if(event->body.type==e.midi&&event->body.size>=3&&event->time.frames>=0&&event->time.frames<frames)
        e.message(event->time.frames,reinterpret_cast<const uint8_t*>(event+1));
    }}
    e.until(frames);
  },nullptr,[](void*h){delete static_cast<Engine*>(h);},nullptr};
+/** @brief Send LV2 control edits from the host's UI thread. */
+int flushKit(LV2UI_Handle handle){
+ auto&ui=*static_cast<Editor*>(handle);
+ int choice=ui.bus.pendingKit.exchange(-1);
+ if(choice>=0){
+   float value=choice;
+   ui.writePort(ui.controller,3,sizeof value,0,&value);
+ }
+ return 0;
+}
+const LV2UI_Idle_Interface idle{flushKit};
 /** @brief Share the editor with LV2 hosts supporting instance access. */
 const LV2UI_Descriptor lvui{
  "urn:ashkit:editor",
- [](const LV2UI_Descriptor*,const char*,const char*,LV2UI_Write_Function,LV2UI_Controller,LV2UI_Widget*w,const LV2_Feature*const*f)->LV2UI_Handle{
+ [](const LV2UI_Descriptor*,const char*,const char*,LV2UI_Write_Function write,LV2UI_Controller controller,LV2UI_Widget*w,const LV2_Feature*const*f)->LV2UI_Handle{
    auto*e=static_cast<Engine*>(feature(f,LV2_INSTANCE_ACCESS_URI));
    if(!e)return nullptr;
-   auto ui=std::make_unique<Editor>(*e);
+    auto ui=std::make_unique<Editor>(*e);
+    ui->writePort=write;ui->controller=controller;
    if(!ui->open(reinterpret_cast<Window>(feature(f,LV2_UI__parent))))return nullptr;
    *w=reinterpret_cast<void*>(ui->w);return ui.release();
- },[](void*h){delete static_cast<Editor*>(h);},nullptr,nullptr};
+ },[](void*h){delete static_cast<Editor*>(h);},nullptr,
+ [](const char*name)->const void*{return !strcmp(name,LV2_UI__idleInterface)?&idle:nullptr;}};
 }
 /** @brief Publish CLAP discovery data. */
 extern "C" CLAP_EXPORT const clap_plugin_entry_t clap_entry={
