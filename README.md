@@ -7,14 +7,13 @@ engine and the interactive X11 editor to the host.
 
 ## Listen
 
-[Watch Ashkit and Bloodshot switch kits](demos/kit-comparison.mp4) or
-[listen in 24-bit stereo](demos/kit-comparison.wav). The 34-second comparison
-plays the same individual hits and 96 BPM groove on both kits, with loudness matched.
+Compare **Ashkit** and **Bloodshot** with the same individual hits and a
+four-bar groove at 96 BPM. The two kits are matched for loudness.
 
-Press Play below to hear the original kit at 96 BPM. The four-bar groove ends with a
-descending fill across all four toms.
+[![Watch the Ashkit and Bloodshot kit comparison (34 seconds)](demos/kit-comparison.jpg)](https://cdn.jsdelivr.net/gh/jardous/ashkit@c5fbe72/demos/kit-comparison.mp4)
 
-https://github.com/user-attachments/assets/9415a3ea-88f7-4cfe-8a65-ae4234d279ce
+[Download the video (MP4, 2.2 MB)](https://raw.githubusercontent.com/jardous/ashkit/main/demos/kit-comparison.mp4)
+| [Download the audio (24-bit WAV)](https://raw.githubusercontent.com/jardous/ashkit/main/demos/kit-comparison.wav)
 
 <details>
 <summary>View the editor screenshot</summary>
